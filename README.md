@@ -44,11 +44,11 @@ The result is saved next to the source as `<name>_iPod.m4v`. Encoding goes to a 
   brew install ffmpeg atomicparsley
   ```
 
-  If they are missing, the app runs that command itself on first launch (status: *Installing required tools…*) and turns green when ready. Tools are looked up in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`.
+  If they are missing, the app asks on launch whether to run that command for you. Nothing is installed without your yes; while Homebrew works, the status line shows what it is doing, and the header turns green when ready. Tools are looked up in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`.
 
 ## Install
 
-Grab `iPodVideoDrop-v1.0.zip` from [Releases](../../releases), unzip and move **iPod Video Drop.app** to `/Applications`.
+Grab `iPodVideoDrop-v1.0.1.zip` from [Releases](../../releases), unzip and move **iPod Video Drop.app** to `/Applications`.
 
 The build is not notarized, so on first launch right-click the app → **Open**, or clear the quarantine flag:
 
@@ -69,7 +69,7 @@ cd iPodVideoDrop
 The script compiles `iPodVideoDrop/main.m` with `clang` (universal arm64 + x86_64), generates the icon from `iPodVideoDropIcon.png`, ad-hoc signs the bundle, installs **iPod Video Drop.app** into `/Applications` and opens it (a running copy is quit first). It builds in a temporary folder, so nothing is written into the project. You can also just double-click `build.command` in Finder.
 
 - `INSTALL_DIR=~/Applications ./build.command` installs somewhere else.
-- `./build.command --zip` also writes `dist/iPodVideoDrop-v1.0.zip` for a release.
+- `./build.command --zip` also writes `dist/iPodVideoDrop-v1.0.1.zip` for a release.
 
 ## Usage
 
@@ -78,7 +78,7 @@ The script compiles `iPodVideoDrop/main.m` with `clang` (universal arm64 + x86_6
 3. When the status reads `Done · N files → .m4v · Movie (stik=9)`, drag the new `_iPod.m4v` files into the **TV** app (iTunes on macOS Mojave and earlier) — they appear under *Movies*.
 4. Sync the iPod from Finder → your iPod → **Movies**.
 
-There is no completion pop-up by design; ⌘Q quits. If a file fails, the status line shows the first useful line of FFmpeg's or AtomicParsley's output.
+Files dropped while a conversion is running join the queue under the drop area, which lists every file with its state. There is no completion pop-up by design; ⌘Q quits. Quitting or closing the window during a conversion asks first, then stops FFmpeg and deletes the unfinished copy. If a file fails, the status line shows the first useful line of FFmpeg's or AtomicParsley's output.
 
 ## The equivalent commands
 

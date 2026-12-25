@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/iPodVideoDrop/main.m"
 NAME="iPod Video Drop"
 BUNDLE_ID="local.ipodvideodrop"
-VERSION="1.0"
+VERSION="1.0.1"
 DEST="${INSTALL_DIR:-/Applications}"
 ZIP=0
 [ "${1:-}" = "--zip" ] && ZIP=1

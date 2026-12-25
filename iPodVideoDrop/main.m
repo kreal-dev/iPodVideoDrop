@@ -5,14 +5,36 @@
 @property(nonatomic) BOOL highlighted;
 @end
 
-@interface AppController : NSObject <NSApplicationDelegate>
+typedef NS_ENUM(NSInteger, ItemState) { ItemWaiting, ItemConverting, ItemDone, ItemFailed };
+
+@interface QueueItem : NSObject
+@property(nonatomic,strong) NSURL *url;
+@property(nonatomic) ItemState state;
+@property(nonatomic,copy) NSString *detail;
+@end
+
+@interface AppController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) NSTextField *deviceLabel;
 @property(nonatomic,strong) NSTextField *pathField;
 @property(nonatomic,strong) NSTextField *statusLabel;
+@property(nonatomic,strong) NSTextField *queueEmptyLabel;
 @property(nonatomic,strong) NSProgressIndicator *progress;
+@property(nonatomic,strong) NSTableView *queueTable;
 @property(nonatomic,strong) DropView *drop;
+// Main thread only.
+@property(nonatomic,strong) NSMutableArray<QueueItem*> *queue;
 @property(nonatomic) BOOL converting;
+@property(nonatomic) BOOL installing;
+@property(nonatomic) BOOL askingInstall;
+@property(nonatomic) BOOL quitting;
+// Shared with the worker thread; guarded by @synchronized(self).
+@property(nonatomic,strong) NSTask *currentTask;
+@property(nonatomic,strong) NSTask *installTask;
+@property(nonatomic) BOOL cancelled;
+@end
+
+@implementation QueueItem
 @end
 
 @implementation DropView
@@ -65,11 +87,69 @@
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     (void)n;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    self.queue=[NSMutableArray array];
     [self buildMenu];
     [self buildUI];
     [self checkTools];
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)s { (void)s; return YES; }
+
+// Closing the window quits the app, so a busy window asks the same question as Quit does.
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    if(!self.converting && !self.installing) return YES;
+    [NSApp terminate:nil];
+    return NO;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)s {
+    (void)s;
+    if(self.quitting) return NSTerminateLater;
+    if(!self.converting && !self.installing) return NSTerminateNow;
+
+    NSAlert *a=[NSAlert new];
+    a.alertStyle=NSAlertStyleWarning;
+    if(self.converting){
+        NSUInteger waiting=0;
+        for(QueueItem *q in self.queue) if(q.state==ItemWaiting) waiting++;
+        a.messageText=@"A conversion is still running";
+        NSString *rest=waiting==0 ? @"" : [NSString stringWithFormat:@" %lu more file%@ in the queue will not be converted.",(unsigned long)waiting,waiting==1?@"":@"s"];
+        a.informativeText=[NSString stringWithFormat:@"Quitting stops it and deletes the unfinished copy.%@ Files that are already done are kept.",rest];
+        [a addButtonWithTitle:@"Keep Converting"];
+    } else {
+        a.messageText=@"The required tools are still being installed";
+        a.informativeText=@"Quitting stops the installation. You will be asked to install them again on the next launch.";
+        [a addButtonWithTitle:@"Keep Installing"];
+    }
+    [a addButtonWithTitle:@"Stop and Quit"];
+    if([a runModal]!=NSAlertSecondButtonReturn) return NSTerminateCancel;
+    // The work may have finished while the question was on screen.
+    if(!self.converting && !self.installing) return NSTerminateNow;
+
+    self.quitting=YES;
+    self.statusLabel.textColor=NSColor.secondaryLabelColor;
+    self.statusLabel.stringValue=@"Stopping…";
+    [self stopTasks];
+    return NSTerminateLater;
+}
+
+// Asks the running tools to stop (ffmpeg, AtomicParsley, brew) and kills whatever ignores the request.
+- (void)stopTasks {
+    NSMutableArray<NSTask*> *tasks=[NSMutableArray array];
+    @synchronized(self){
+        self.cancelled=YES;
+        if(self.currentTask) [tasks addObject:self.currentTask];
+        if(self.installTask) [tasks addObject:self.installTask];
+    }
+    for(NSTask *t in tasks) if(t.isRunning) [t terminate];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        for(NSTask *t in tasks) if(t.isRunning) kill(t.processIdentifier,SIGKILL);
+    });
+}
+
+- (void)finishQuitIfIdle {
+    if(self.quitting && !self.converting && !self.installing) [NSApp replyToApplicationShouldTerminate:YES];
+}
 
 - (void)buildMenu {
     NSMenu *main=[[NSMenu alloc]initWithTitle:@"Main Menu"];
@@ -86,12 +166,13 @@
 }
 
 - (void)buildUI {
-    CGFloat w=700,h=560;
+    CGFloat w=700,h=660;
     self.window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,w,h)
                                            styleMask:(NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable)
                                              backing:NSBackingStoreBuffered defer:NO];
     self.window.title=@"iPod Video Drop";
     self.window.minSize=NSMakeSize(620,500);
+    self.window.delegate=self;
     NSView *c=self.window.contentView;
 
     self.deviceLabel=[NSTextField labelWithString:@"●  iPod nano 7 Movie Converter"];
@@ -115,10 +196,41 @@
     info.frame=NSMakeRect(w-110,h-109,82,36);
     [c addSubview:info];
 
-    self.drop=[[DropView alloc]initWithFrame:NSMakeRect(32,125,w-64,h-250)];
+    self.drop=[[DropView alloc]initWithFrame:NSMakeRect(32,270,w-64,h-395)];
     __weak AppController *weak=self;
-    self.drop.handler=^(NSArray<NSURL*> *u){ [weak convertURLs:u]; };
+    self.drop.handler=^(NSArray<NSURL*> *u){ [weak enqueueURLs:u]; };
     [c addSubview:self.drop];
+
+    // The queue: every dropped file with its state, also while a conversion is running.
+    NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(32,108,w-64,148)];
+    scroll.borderType=NSBezelBorder;
+    scroll.hasVerticalScroller=YES;
+    scroll.autohidesScrollers=YES;
+    self.queueTable=[[NSTableView alloc]initWithFrame:scroll.bounds];
+    self.queueTable.headerView=nil;
+    self.queueTable.rowHeight=22;
+    self.queueTable.usesAlternatingRowBackgroundColors=YES;
+    self.queueTable.columnAutoresizingStyle=NSTableViewLastColumnOnlyAutoresizingStyle;
+    self.queueTable.focusRingType=NSFocusRingTypeNone;
+    NSTableColumn *fileColumn=[[NSTableColumn alloc]initWithIdentifier:@"file"];
+    fileColumn.width=380;
+    fileColumn.editable=NO;
+    NSTableColumn *stateColumn=[[NSTableColumn alloc]initWithIdentifier:@"state"];
+    stateColumn.width=230;
+    stateColumn.editable=NO;
+    [self.queueTable addTableColumn:fileColumn];
+    [self.queueTable addTableColumn:stateColumn];
+    self.queueTable.dataSource=self;
+    self.queueTable.delegate=self;
+    scroll.documentView=self.queueTable;
+    [c addSubview:scroll];
+
+    self.queueEmptyLabel=[NSTextField labelWithString:@"Queue is empty · files dropped during a conversion wait here"];
+    self.queueEmptyLabel.frame=NSMakeRect(32,172,w-64,20);
+    self.queueEmptyLabel.alignment=NSTextAlignmentCenter;
+    self.queueEmptyLabel.font=[NSFont systemFontOfSize:12];
+    self.queueEmptyLabel.textColor=NSColor.tertiaryLabelColor;
+    [c addSubview:self.queueEmptyLabel];
 
     self.progress=[[NSProgressIndicator alloc]initWithFrame:NSMakeRect(72,84,w-144,8)];
     self.progress.indeterminate=NO;
@@ -155,40 +267,97 @@
     return nil;
 }
 
+- (BOOL)toolsReady {
+    return [self tool:@"ffmpeg"] && [self tool:@"AtomicParsley"];
+}
+
+- (void)showToolsReady {
+    self.deviceLabel.stringValue=@"●  Ready · FFmpeg + Movie metadata";
+    self.deviceLabel.textColor=NSColor.systemGreenColor;
+}
+
+// Nothing is installed without a yes: the missing tools are named and the user decides.
 - (void)checkTools {
-    NSString *ff=[self tool:@"ffmpeg"], *ap=[self tool:@"AtomicParsley"];
-    if(ff && ap){
-        self.deviceLabel.stringValue=@"●  Ready · FFmpeg + Movie metadata";
-        self.deviceLabel.textColor=NSColor.systemGreenColor;
+    if([self toolsReady]){ [self showToolsReady]; return; }
+    if(self.installing || self.askingInstall) return;
+    self.deviceLabel.stringValue=@"●  FFmpeg / AtomicParsley missing";
+    self.deviceLabel.textColor=NSColor.systemRedColor;
+    if(![self tool:@"brew"]){
+        self.statusLabel.stringValue=@"Install Homebrew (brew.sh), then relaunch";
         return;
     }
-    self.deviceLabel.stringValue=@"●  Installing required tools…";
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        BOOL ok=[self installTools];
+    NSAlert *a=[NSAlert new];
+    a.messageText=@"Install FFmpeg and AtomicParsley?";
+    a.informativeText=@"iPod Video Drop converts video with these two free tools, and they are not on this Mac yet. They can be installed with Homebrew (brew install ffmpeg atomicparsley). This downloads a few hundred megabytes and can take several minutes.";
+    [a addButtonWithTitle:@"Install"];
+    [a addButtonWithTitle:@"Not Now"];
+    self.askingInstall=YES;
+    [a beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r){
+        self.askingInstall=NO;
+        if(r==NSAlertFirstButtonReturn) [self installTools];
+        else self.statusLabel.stringValue=@"Tools not installed · drop a file to be asked again";
+    }];
+}
+
+// Runs brew in the background and shows what it is doing, line by line.
+- (void)installTools {
+    NSString *brew=[self tool:@"brew"];
+    if(!brew || self.installing) return;
+    NSTask *t=[NSTask new];
+    t.executableURL=[NSURL fileURLWithPath:brew];
+    t.arguments=@[@"install",@"ffmpeg",@"atomicparsley"];
+    NSPipe *p=[NSPipe pipe];
+    t.standardOutput=p;
+    t.standardError=p;
+    __block NSString *lastLine=nil;   // main thread only
+    p.fileHandleForReading.readabilityHandler=^(NSFileHandle *h){
+        NSData *d=h.availableData;
+        if(d.length==0){ h.readabilityHandler=nil; return; }
+        NSString *text=[[NSString alloc]initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *line=nil;
+        for(NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]){
+            NSString *trim=[raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if([trim hasPrefix:@"==> "]) trim=[trim substringFromIndex:4];
+            if(trim.length) line=trim;
+        }
+        if(!line) return;
         dispatch_async(dispatch_get_main_queue(),^{
-            if(ok){
-                self.deviceLabel.stringValue=@"●  Ready · FFmpeg + Movie metadata";
-                self.deviceLabel.textColor=NSColor.systemGreenColor;
+            lastLine=line;
+            if(self.installing && !self.quitting) self.statusLabel.stringValue=[@"Homebrew · " stringByAppendingString:line];
+        });
+    };
+    t.terminationHandler=^(NSTask *done){
+        BOOL ok=done.terminationStatus==0;
+        dispatch_async(dispatch_get_main_queue(),^{
+            @synchronized(self){ self.installTask=nil; }
+            self.installing=NO;
+            [self.progress stopAnimation:nil];
+            self.progress.indeterminate=NO;
+            self.progress.doubleValue=0;
+            if(self.quitting){ [self finishQuitIfIdle]; return; }
+            if(ok && [self toolsReady]){
+                [self showToolsReady];
                 self.statusLabel.stringValue=@"Ready · drop video files";
             } else {
                 self.deviceLabel.stringValue=@"●  FFmpeg / AtomicParsley missing";
                 self.deviceLabel.textColor=NSColor.systemRedColor;
-                self.statusLabel.stringValue=@"Install Homebrew, then relaunch";
+                self.statusLabel.stringValue=[NSString stringWithFormat:@"Installation failed · %@",lastLine ?: @"brew gave no output"];
             }
         });
-    });
-}
-
-- (BOOL)installTools {
-    NSString *brew=[self tool:@"brew"];
-    if(!brew) return NO;
-    NSTask *t=[NSTask new];
-    t.executableURL=[NSURL fileURLWithPath:brew];
-    t.arguments=@[@"install",@"ffmpeg",@"atomicparsley"];
+    };
     NSError *e=nil;
-    if(![t launchAndReturnError:&e]) return NO;
-    [t waitUntilExit];
-    return t.terminationStatus==0;
+    if(![t launchAndReturnError:&e]){
+        self.statusLabel.stringValue=[NSString stringWithFormat:@"Could not start Homebrew · %@",e.localizedDescription ?: @"unknown error"];
+        return;
+    }
+    @synchronized(self){ self.installTask=t; }
+    self.installing=YES;
+    self.deviceLabel.stringValue=@"●  Installing FFmpeg + AtomicParsley…";
+    self.deviceLabel.textColor=NSColor.systemOrangeColor;
+    self.statusLabel.textColor=NSColor.secondaryLabelColor;
+    self.statusLabel.stringValue=@"Homebrew · starting…";
+    self.progress.indeterminate=YES;
+    [self.progress startAnimation:nil];
 }
 
 - (BOOL)run:(NSString *)exe args:(NSArray<NSString*> *)args output:(NSString **)output {
@@ -198,13 +367,22 @@
     NSPipe *p=[NSPipe pipe];
     t.standardOutput=p;
     t.standardError=p;
-    NSError *e=nil;
-    if(![t launchAndReturnError:&e]){
-        if(output) *output=e.localizedDescription ?: @"Could not start tool";
-        return NO;
+    // Registered under the lock so a quit either sees the task and stops it, or stops it from starting.
+    @synchronized(self){
+        if(self.cancelled){
+            if(output) *output=@"Cancelled";
+            return NO;
+        }
+        NSError *e=nil;
+        if(![t launchAndReturnError:&e]){
+            if(output) *output=e.localizedDescription ?: @"Could not start tool";
+            return NO;
+        }
+        self.currentTask=t;
     }
     NSData *data=[[p fileHandleForReading] readDataToEndOfFile];
     [t waitUntilExit];
+    @synchronized(self){ self.currentTask=nil; }
     NSString *text=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if(!text) text=[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
     if(output) *output=text ?: @"";
@@ -285,71 +463,200 @@
     return NO;
 }
 
-- (void)convertURLs:(NSArray<NSURL*> *)urls {
-    if(self.converting || urls.count==0) return;
-    if(![self tool:@"ffmpeg"] || ![self tool:@"AtomicParsley"]){
-        self.statusLabel.stringValue=@"Required tools are still unavailable";
+// The unfinished output, plus the scratch copy AtomicParsley keeps beside it while rewriting
+// (<name>-temp-<number>.m4v) when it is stopped halfway.
+- (void)removePartialFiles:(NSString *)tmp {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    [fm removeItemAtPath:tmp error:nil];
+    NSString *dir=tmp.stringByDeletingLastPathComponent;
+    NSString *prefix=[tmp.lastPathComponent.stringByDeletingPathExtension stringByAppendingString:@"-temp-"];
+    for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]){
+        if([name hasPrefix:prefix]) [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+    }
+}
+
+- (BOOL)isCancelled {
+    @synchronized(self){ return self.cancelled; }
+}
+
+// Worker thread. Converts one file; on failure or cancellation nothing unfinished stays on disk.
+- (BOOL)convertFile:(NSURL *)u error:(NSString **)errorText {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *base=[[u URLByDeletingPathExtension] path];
+    NSString *out=[base stringByAppendingString:@"_iPod.m4v"];
+    NSString *tmp=[base stringByAppendingString:@"_iPod.tmp.m4v"];
+    [self removePartialFiles:tmp];
+
+    NSString *diagnostic=nil;
+    BOOL ok=[self run:[self tool:@"ffmpeg"] args:[self ffmpegArgsForInput:u.path output:tmp] output:&diagnostic];
+    if(ok){
+        NSString *metaError=nil;
+        ok=[self writeMovieMetadata:tmp error:&metaError];
+        if(!ok) diagnostic=metaError;
+    }
+    if(ok && ![self isCancelled]){
+        // Replace an earlier _iPod.m4v only once the new one is complete.
+        NSError *moveError=nil;
+        [fm removeItemAtPath:out error:nil];
+        ok=[fm moveItemAtPath:tmp toPath:out error:&moveError];
+        if(!ok) diagnostic=moveError.localizedDescription;
+    } else if(ok){
+        ok=NO;
+    }
+    if(!ok){
+        [self removePartialFiles:tmp];
+        if(errorText) *errorText=[self isCancelled] ? @"Stopped" : [self usefulError:diagnostic ?: @""];
+    }
+    return ok;
+}
+
+- (void)reloadQueue {
+    [self.queueTable reloadData];
+    self.queueEmptyLabel.hidden=self.queue.count>0;
+    NSUInteger finished=0;
+    NSInteger current=-1;
+    for(NSUInteger i=0;i<self.queue.count;i++){
+        ItemState st=self.queue[i].state;
+        if(st==ItemDone || st==ItemFailed) finished++;
+        if(st==ItemConverting) current=(NSInteger)i;
+    }
+    self.progress.doubleValue=self.queue.count ? (double)finished/(double)self.queue.count : 0;
+    if(current>=0) [self.queueTable scrollRowToVisible:current];
+}
+
+// Files dropped at any moment join the queue; a running conversion just carries on to them.
+- (void)enqueueURLs:(NSArray<NSURL*> *)urls {
+    if(urls.count==0 || self.quitting) return;
+    if(![self toolsReady]){
+        if(self.installing) self.statusLabel.stringValue=@"Tools are still installing · drop the files again when it finishes";
+        else [self checkTools];
+        return;
+    }
+    if(!self.converting){
+        // A new batch: the results of the previous one leave the list.
+        [self.queue removeAllObjects];
+        self.statusLabel.textColor=NSColor.secondaryLabelColor;
+    }
+    NSUInteger added=0;
+    for(NSURL *u in urls){
+        if(!u.isFileURL) continue;
+        BOOL pending=NO;
+        for(QueueItem *q in self.queue){
+            if((q.state==ItemWaiting || q.state==ItemConverting) && [q.url.path isEqualToString:u.path]){ pending=YES; break; }
+        }
+        if(pending) continue;
+        QueueItem *item=[QueueItem new];
+        item.url=u;
+        item.state=ItemWaiting;
+        [self.queue addObject:item];
+        added++;
+    }
+    [self reloadQueue];
+    if(added==0) return;
+    if(self.converting) [self showConvertingStatus];
+    else [self startNext];
+}
+
+- (void)showConvertingStatus {
+    NSUInteger finished=0;
+    QueueItem *current=nil;
+    for(QueueItem *q in self.queue){
+        if(q.state==ItemDone || q.state==ItemFailed) finished++;
+        if(q.state==ItemConverting) current=q;
+    }
+    if(!current || self.quitting) return;
+    self.statusLabel.stringValue=[NSString stringWithFormat:@"Converting %@… (%lu of %lu)",current.url.lastPathComponent,(unsigned long)(finished+1),(unsigned long)self.queue.count];
+}
+
+- (void)startNext {
+    QueueItem *item=nil;
+    if(![self isCancelled]){
+        for(QueueItem *q in self.queue) if(q.state==ItemWaiting){ item=q; break; }
+    }
+    if(!item){
+        self.converting=NO;
+        [self queueFinished];
         return;
     }
     self.converting=YES;
-    self.progress.doubleValue=0;
-
+    item.state=ItemConverting;
+    [self reloadQueue];
+    [self showConvertingStatus];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        NSUInteger done=0, total=urls.count, failed=0;
-        NSString *firstFailure=nil;
-        NSFileManager *fm=NSFileManager.defaultManager;
-
-        for(NSURL *u in urls){
-            if(!u.isFileURL) continue;
-            dispatch_async(dispatch_get_main_queue(),^{
-                self.statusLabel.stringValue=[NSString stringWithFormat:@"Converting %@…",u.lastPathComponent];
-            });
-
-            NSString *base=[[u URLByDeletingPathExtension] path];
-            NSString *out=[base stringByAppendingString:@"_iPod.m4v"];
-            NSString *tmp=[base stringByAppendingString:@"_iPod.tmp.m4v"];
-            [fm removeItemAtPath:tmp error:nil];
-
-            NSString *diagnostic=nil;
-            BOOL ok=[self run:[self tool:@"ffmpeg"] args:[self ffmpegArgsForInput:u.path output:tmp] output:&diagnostic];
-            if(ok){
-                NSString *metaError=nil;
-                ok=[self writeMovieMetadata:tmp error:&metaError];
-                if(!ok) diagnostic=metaError;
-            }
-            if(ok){
-                // Replace an earlier _iPod.m4v only once the new one is complete.
-                NSError *moveError=nil;
-                [fm removeItemAtPath:out error:nil];
-                ok=[fm moveItemAtPath:tmp toPath:out error:&moveError];
-                if(!ok) diagnostic=moveError.localizedDescription;
-            }
-            if(!ok){
-                failed++;
-                [fm removeItemAtPath:tmp error:nil];
-                if(!firstFailure){
-                    NSString *reason=[self usefulError:diagnostic ?: @""];
-                    firstFailure=[NSString stringWithFormat:@"%@ — %@",u.lastPathComponent,reason];
-                }
-            }
-            done++;
-            dispatch_async(dispatch_get_main_queue(),^{
-                self.progress.doubleValue=(double)done/(double)total;
-            });
-        }
-
+        NSString *reason=nil;
+        BOOL ok=[self convertFile:item.url error:&reason];
         dispatch_async(dispatch_get_main_queue(),^{
-            self.converting=NO;
-            if(failed==0){
-                self.progress.doubleValue=1;
-                self.statusLabel.stringValue=[NSString stringWithFormat:@"Done · %lu file%@ → .m4v · Movie (stik=9)",(unsigned long)done,done==1?@"":@"s"];
-                self.statusLabel.textColor=NSColor.systemGreenColor;
-            } else {
-                self.statusLabel.stringValue=[NSString stringWithFormat:@"%lu failed · %@",(unsigned long)failed,firstFailure ?: @"See source format"];
-                self.statusLabel.textColor=NSColor.systemRedColor;
-            }
+            item.state=ok ? ItemDone : ItemFailed;
+            item.detail=reason;
+            [self reloadQueue];
+            [self startNext];
         });
     });
+}
+
+- (void)queueFinished {
+    if(self.quitting){ [self finishQuitIfIdle]; return; }
+    NSUInteger done=0, failed=0;
+    QueueItem *firstFailure=nil;
+    for(QueueItem *q in self.queue){
+        if(q.state==ItemDone) done++;
+        else if(q.state==ItemFailed){ failed++; if(!firstFailure) firstFailure=q; }
+    }
+    if(failed==0){
+        self.statusLabel.stringValue=[NSString stringWithFormat:@"Done · %lu file%@ → .m4v · Movie (stik=9)",(unsigned long)done,done==1?@"":@"s"];
+        self.statusLabel.textColor=NSColor.systemGreenColor;
+    } else {
+        self.statusLabel.stringValue=[NSString stringWithFormat:@"%lu failed · %@ — %@",(unsigned long)failed,firstFailure.url.lastPathComponent,firstFailure.detail ?: @"See source format"];
+        self.statusLabel.textColor=NSColor.systemRedColor;
+    }
+}
+
+#pragma mark Queue list
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    (void)tableView;
+    return (NSInteger)self.queue.count;
+}
+
+- (NSString *)stateTextForItem:(QueueItem *)item {
+    switch(item.state){
+        case ItemWaiting: return @"Waiting";
+        case ItemConverting: return @"Converting…";
+        case ItemDone: return @"Done";
+        case ItemFailed: return item.detail.length ? [@"Failed · " stringByAppendingString:item.detail] : @"Failed";
+    }
+    return @"";
+}
+
+- (id)tableView:(NSTableView *)tableView objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    (void)tableView;
+    if(row<0 || (NSUInteger)row>=self.queue.count) return nil;
+    QueueItem *item=self.queue[(NSUInteger)row];
+    BOOL isFile=[column.identifier isEqualToString:@"file"];
+    NSColor *color=NSColor.secondaryLabelColor;
+    if(isFile) color=item.state==ItemWaiting ? NSColor.secondaryLabelColor : NSColor.labelColor;
+    else if(item.state==ItemConverting) color=NSColor.controlAccentColor;
+    else if(item.state==ItemDone) color=NSColor.systemGreenColor;
+    else if(item.state==ItemFailed) color=NSColor.systemRedColor;
+    NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
+    style.lineBreakMode=isFile ? NSLineBreakByTruncatingMiddle : NSLineBreakByTruncatingTail;
+    NSString *text=isFile ? item.url.lastPathComponent : [self stateTextForItem:item];
+    return [[NSAttributedString alloc]initWithString:text ?: @"" attributes:@{
+        NSForegroundColorAttributeName:color,
+        NSFontAttributeName:[NSFont systemFontOfSize:12 weight:(item.state==ItemConverting && isFile) ? NSFontWeightSemibold : NSFontWeightRegular],
+        NSParagraphStyleAttributeName:style}];
+}
+
+- (BOOL)tableView:(NSTableView *)tableView shouldSelectRow:(NSInteger)row {
+    (void)tableView; (void)row;
+    return NO;
+}
+
+- (NSString *)tableView:(NSTableView *)tableView toolTipForCell:(NSCell *)cell rect:(NSRectPointer)rect tableColumn:(NSTableColumn *)column row:(NSInteger)row mouseLocation:(NSPoint)mouseLocation {
+    (void)tableView; (void)cell; (void)rect; (void)column; (void)mouseLocation;
+    if(row<0 || (NSUInteger)row>=self.queue.count) return nil;
+    QueueItem *item=self.queue[(NSUInteger)row];
+    return [NSString stringWithFormat:@"%@\n%@",item.url.path,[self stateTextForItem:item]];
 }
 @end
 
