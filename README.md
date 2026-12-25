@@ -61,7 +61,7 @@ xattr -dr com.apple.quarantine "/Applications/iPod Video Drop.app"
 Needs only the Xcode Command Line Tools (`xcode-select --install`):
 
 ```bash
-git clone https://github.com/Kreal-exe/iPodVideoDrop.git
+git clone https://github.com/kreal-dev/iPodVideoDrop.git
 cd iPodVideoDrop
 ./build.command
 ```
